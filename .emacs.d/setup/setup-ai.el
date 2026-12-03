@@ -43,16 +43,17 @@
 ;;   questions -- `my/ai--gptel-usable-p' checks for the key rather than the
 ;;   package, otherwise every request would fail at the network layer with a
 ;;   message that does not mention the real problem.
-;; * the CloudCode CLI otherwise, driven through `cloudcode run'.
+;; * a headless Jetski turn otherwise, through `my/ai-jetski-runner': a script
+;;   that takes the prompt on stdin and prints only the answer on stdout.
 ;;
-;; Both are asynchronous.  A commit message takes a few seconds and Emacs
-;; stays live throughout; the buffer is filled in when the answer lands, so
-;; you can keep typing your own message and it will simply be replaced.
+;; Both are asynchronous.  A commit message takes a few seconds (a Jetski
+;; turn about fifteen) and Emacs stays live throughout; the buffer is filled
+;; in when the answer lands, so you can keep typing your own message and it
+;; will simply be replaced.
 ;;
-;; CLI output is not a clean channel -- `cloudcode run' prints a banner and
-;; ANSI colour before the reply -- so the prompt asks for the answer between
-;; two markers and `my/ai--extract' pulls out what is between them.  Parsing
-;; by "skip the first N lines" broke the moment the banner changed.
+;; The prompt asks for the answer between two markers and `my/ai--extract'
+;; pulls out what is between them, so a preamble or a stray status line
+;; around the reply does not end up in the commit message.
 
 ;;; Code:
 
@@ -69,16 +70,21 @@
   "Which backend to use, or nil to pick the best available."
   :type '(choice (const :tag "Automatic" nil)
                  (const :tag "gptel"     gptel)
-                 (const :tag "CloudCode CLI" cloudcode))
+                 (const :tag "Jetski" jetski))
   :group 'my/ai)
 
-(defcustom my/ai-cloudcode-executable
-  (or (executable-find "cloudcode")
-      (let ((p (expand-file-name "~/.cloudcode/bin/cloudcode")))
-        (and (file-executable-p p) p))
-      (executable-find "opencode"))
-  "Path to the CloudCode (or opencode) CLI."
+(defcustom my/ai-jetski-runner
+  (let ((p (expand-file-name "~/.local/share/jetski-run/jetski_run.py")))
+    (and (file-readable-p p) p))
+  "Script that runs one headless Jetski turn, or nil when there is none.
+It reads the prompt on stdin, prints only the answer on stdout, and exits
+non-zero with the reason on stderr when the turn fails."
   :type '(choice (const :tag "None" nil) file)
+  :group 'my/ai)
+
+(defcustom my/ai-jetski-model "opus"
+  "Model passed to `my/ai-jetski-runner': an alias it knows, or a model id."
+  :type 'string
   :group 'my/ai)
 
 (defcustom my/ai-timeout 120
@@ -137,9 +143,9 @@ key\" as \"no gptel\" and fall through to the CLI."
   "The backend to use, or nil if nothing is available."
   (or my/ai-backend
       (cond ((my/ai--gptel-usable-p) 'gptel)
-            ((and my/ai-cloudcode-executable
-                  (file-executable-p my/ai-cloudcode-executable))
-             'cloudcode)
+            ((and my/ai-jetski-runner
+                  (file-readable-p my/ai-jetski-runner))
+             'jetski)
             (t nil))))
 
 (defconst my/ai--begin "<<<ANSWER"
@@ -161,41 +167,72 @@ key\" as \"no gptel\" and fall through to the CLI."
          (let* ((from (+ start (length my/ai--begin)))
                 (stop (string-search my/ai--end clean from)))
            (substring clean from (or stop (length clean))))
-       ;; No markers: drop the CLI's "> agent · model" banner line and hope.
+       ;; No markers: drop a leading "> ..." banner line, if any, and hope.
        (replace-regexp-in-string "\\`\\(?:[ \t]*\n\\)*>[^\n]*\n" "" clean)))))
 
-(defun my/ai--cloudcode (prompt callback)
-  "Send PROMPT through the CloudCode CLI, calling CALLBACK with the answer."
-  (let* ((buf (generate-new-buffer " *ai-cli*"))
+(defun my/ai--jetski (prompt callback)
+  "Send PROMPT through one headless Jetski turn, calling CALLBACK with the answer."
+  (let* ((buf (generate-new-buffer " *ai-jetski*"))
+         ;; stderr on its own pipe: the runner prints its model and
+         ;; conversation id there, which must not end up in the answer.
+         ;; `ignore' keeps the pipe's own status line out of that text.
+         (err (make-pipe-process :name "my-ai-stderr"
+                                 :buffer (generate-new-buffer " *ai-jetski-err*")
+                                 :noquery t
+                                 :sentinel #'ignore))
          (proc (make-process
                 :name "my-ai"
                 :buffer buf
+                :stderr err
                 :noquery t
                 :connection-type 'pipe
-                :command (list my/ai-cloudcode-executable
-                               "run" "--title=" prompt)
+                :command (list (or (executable-find "python3") "python3")
+                               my/ai-jetski-runner
+                               "--model" my/ai-jetski-model
+                               ;; Answers only: no file writes, CL or chat changes.
+                               "--profile" "read-only"
+                               "--cwd" (expand-file-name default-directory)
+                               "--timeout" (number-to-string my/ai-timeout)
+                               ;; Recorded, so the conversation is deleted later
+                               ;; with the other automation conversations.
+                               "--source" "emacs-ai"
+                               "--title" "Emacs AI")
                 :sentinel
                 (lambda (proc _event)
                   (unless (process-live-p proc)
-                    (let ((raw (with-current-buffer (process-buffer proc)
-                                 (buffer-string))))
-                      (kill-buffer (process-buffer proc))
-                      (if (zerop (process-exit-status proc))
-                          (funcall callback (my/ai--extract raw))
-                        (message "AI: cloudcode exited %d"
-                                 (process-exit-status proc)))))))))
-    ;; Close stdin at once.  `cloudcode run' takes its prompt on the command
-    ;; line but still reads stdin, so with the pipe left open it waits for
-    ;; input that never comes and the request hangs until the timeout below
-    ;; kills it -- which looks exactly like a slow model.
+                    ;; stderr is a separate pipe, which can still hold the
+                    ;; last lines when this runs: read it a moment later.
+                    (run-at-time 0.2 nil #'my/ai--jetski-finish
+                                 proc err callback))))))
+    ;; The prompt goes in on stdin, which keeps a large diff off the command
+    ;; line; closing stdin is what starts the turn.
+    (process-send-string proc prompt)
     (process-send-eof proc)
-    ;; Do not leave a wedged CLI running forever holding a buffer.
-    (run-with-timer my/ai-timeout nil
+    ;; The runner ends the turn itself after `my/ai-timeout'.  This is the
+    ;; backstop for a runner that hangs before it gets that far.
+    (run-with-timer (+ my/ai-timeout 30) nil
                     (lambda ()
                       (when (process-live-p proc)
                         (message "AI: timed out after %ds" my/ai-timeout)
                         (delete-process proc))))
     proc))
+
+(defun my/ai--jetski-finish (proc err callback)
+  "Pass the answer of the finished runner PROC to CALLBACK.
+When PROC failed, report the first line it wrote to the stderr pipe ERR,
+which is where the runner states the reason."
+  (let ((raw (with-current-buffer (process-buffer proc) (buffer-string)))
+        (why (with-current-buffer (process-buffer err)
+               (string-trim (buffer-string)))))
+    (kill-buffer (process-buffer proc))
+    (kill-buffer (process-buffer err))
+    (delete-process err)
+    (if (zerop (process-exit-status proc))
+        (funcall callback (my/ai--extract raw))
+      (message "AI: Jetski run failed (exit %d): %s"
+               (process-exit-status proc)
+               (or (car (split-string why "\n" t))
+                   "no reason given")))))
 
 (defun my/ai--gptel (prompt system callback)
   "Send PROMPT with SYSTEM through gptel, calling CALLBACK with the answer."
@@ -211,14 +248,14 @@ key\" as \"no gptel\" and fall through to the CLI."
   "Ask the available backend PROMPT under SYSTEM; call CALLBACK with the text."
   (pcase (my/ai--backend)
     ('gptel     (my/ai--gptel prompt system callback))
-    ('cloudcode (my/ai--cloudcode
-                 ;; The CLI has no system-prompt argument, so fold the
+    ('jetski    (my/ai--jetski
+                 ;; The runner has no system-prompt argument, so fold the
                  ;; instructions in and ask for delimiters we can find again.
                  (format "%s\n\nWrap your entire answer between %s and %s.\n\n%s"
                          system my/ai--begin my/ai--end prompt)
                  callback))
     (_ (user-error
-        "No AI backend: gptel has no key and no cloudcode CLI was found"))))
+        "No AI backend: gptel has no key and no Jetski runner was found"))))
 
 
 ;;; Commit messages ------------------------------------------------------------

@@ -133,7 +133,6 @@
     (require-prof 'setup-company)
     (require-prof 'setup-gptel)
     (require-prof 'setup-ai)
-    (require-prof 'setup-cloudcode)
     (require-prof 'setup-jetski)
     (require-prof 'setup-bookmarks)
     (require-prof 'setup-versioning)
