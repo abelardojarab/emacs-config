@@ -190,6 +190,7 @@
     (require-prof 'setup-jump)
     (require-prof 'setup-ergoemacs)
     (require-prof 'setup-server)
+    (require-prof 'setup-emacs-mcp)
     (require-prof 'setup-nettools)
 
     ;; User local overrides
